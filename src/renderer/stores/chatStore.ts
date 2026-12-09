@@ -251,7 +251,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
       timestamp: new Date().toISOString(),
     };
 
+    // The main process titles a conversation when its first message is a user
+    // message (DatabaseService.saveMessage, first 80 chars). Mirror that here so
+    // the pane header and conversation list show it without waiting for the
+    // conversation list to be reloaded.
+    const optimisticTitle = !activeConversation.title && get().messages.length === 0
+      ? content.slice(0, 80)
+      : null;
+
     set((state) => ({
+      ...(optimisticTitle
+        ? {
+            activeConversation: state.activeConversation?.id === conversationId
+              ? { ...state.activeConversation, title: optimisticTitle }
+              : state.activeConversation,
+            conversations: state.conversations.map((c) =>
+              c.id === conversationId && !c.title ? { ...c, title: optimisticTitle } : c,
+            ),
+          }
+        : {}),
       messages: [...state.messages, tempMessage],
       isStreaming: true,
       streamBuffer: '',
