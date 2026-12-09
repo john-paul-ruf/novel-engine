@@ -70,6 +70,11 @@ export class LlamaServerClient implements IModelProvider {
   private activeStreams: Map<string, AbortController> = new Map();
   private streamBookMap: Map<string, string> = new Map();
   private baseUrl: string;
+  /**
+   * Per-slot n_ctx reported by llama-server's /props, keyed by model id
+   * ('' = the server default). Only real (positive) values are cached.
+   */
+  private serverContextWindows: Map<string, number> = new Map();
 
   constructor(
     private booksDir: string,
@@ -90,6 +95,7 @@ export class LlamaServerClient implements IModelProvider {
   setBaseUrl(url: string): void {
     this.baseUrl = url.startsWith('http') ? url : `http://${url}`;
     this._available = null;
+    this.serverContextWindows.clear();
   }
 
   async isAvailable(): Promise<boolean> {
@@ -116,6 +122,83 @@ export class LlamaServerClient implements IModelProvider {
       this._available = false;
       return false;
     }
+  }
+
+  /**
+   * Read the per-slot context size (n_ctx) from llama-server's /props endpoint.
+   *
+   * In router mode (several models behind one server) the bare /props reports
+   * n_ctx 0, so pass the model id to get that model's own props
+   * (`/props?model=<id>`). If that request fails or reports nothing, the bare
+   * /props is tried instead. With `--parallel N`, the value is already per slot.
+   *
+   * Returns undefined when the server is unreachable or does not report it.
+   * Only a reported value is cached (per model, until the base URL changes);
+   * anything else is asked again on the next call.
+   */
+  async getServerContextWindow(model?: string, signal?: AbortSignal): Promise<number | undefined> {
+    const key = model ?? '';
+    const cached = this.serverContextWindows.get(key);
+    if (cached !== undefined) return cached;
+    const urls = model
+      ? [`${this.baseUrl}/props?model=${encodeURIComponent(model)}`, `${this.baseUrl}/props`]
+      : [`${this.baseUrl}/props`];
+    const timeout = AbortSignal.timeout(5_000);
+    let lastError: unknown;
+    for (const url of urls) {
+      try {
+        const resp = await fetch(url, {
+          method: 'GET',
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json() as {
+          n_ctx?: unknown;
+          default_generation_settings?: { n_ctx?: unknown };
+        };
+        const n = data.default_generation_settings?.n_ctx ?? data.n_ctx;
+        if (typeof n === 'number' && n > 0) {
+          this.serverContextWindows.set(key, n);
+          return n;
+        }
+      } catch (err) {
+        lastError = err;
+        if (signal?.aborted) break;
+      }
+    }
+    if (lastError !== undefined) {
+      console.warn(
+        `[LlamaServerClient] Could not read n_ctx from ${this.baseUrl}/props${model ? ` for ${model}` : ''}:`,
+        lastError instanceof Error ? lastError.message : lastError,
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * Context windows for the models listed by `/v1/models`, for model discovery.
+   *
+   * A single-model server reports its n_ctx on the bare /props, which then
+   * applies to every listed model. A router reports 0 there; only models whose
+   * status is "loaded" are then asked individually, because asking about an
+   * unloaded model can make the router load it.
+   */
+  async getDiscoveryContextWindows(
+    entries: ReadonlyArray<{ id: string; status?: string }>,
+  ): Promise<Map<string, number>> {
+    const windows = new Map<string, number>();
+    const serverDefault = await this.getServerContextWindow();
+    if (serverDefault !== undefined) {
+      for (const entry of entries) windows.set(entry.id, serverDefault);
+      return windows;
+    }
+    await Promise.all(entries
+      .filter((entry) => entry.status === 'loaded')
+      .map(async (entry) => {
+        const n = await this.getServerContextWindow(entry.id);
+        if (n !== undefined) windows.set(entry.id, n);
+      }));
+    return windows;
   }
 
   invalidateAvailabilityCache(): void {
@@ -249,9 +332,13 @@ export class LlamaServerClient implements IModelProvider {
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
 
-    // Hard ceiling: never exceed 98% of the context window to avoid
-    // silent truncation by the model.
-    const contextCeiling = Math.floor(MAX_CALL_CONTEXT_TOKENS * 0.98);
+    // The server's real per-slot context window (from /props), capped at the
+    // global ceiling; MAX_CALL_CONTEXT_TOKENS when the server does not report
+    // it, which preserves the previous behavior. Looked up at the first context
+    // check (turn 2) rather than up front: by then the first request has loaded
+    // the model, which matters in router mode, where /props?model= for an
+    // unloaded model would wait for the load.
+    let contextWindow: number | undefined;
 
     let exitReason: 'natural' | 'context-ceiling' | 'max-turns' = 'max-turns';
 
@@ -261,7 +348,15 @@ export class LlamaServerClient implements IModelProvider {
         // Compact old tool results if we're approaching the ceiling (>= 80%)
         // before checking the hard limit. Only break if compaction fails.
         let estimatedTokens = this.estimateMessageTokens(apiMessages);
-        const compactionThreshold = Math.floor(MAX_CALL_CONTEXT_TOKENS * 0.80);
+        if (turn > 0 && contextWindow === undefined) {
+          const serverWindow = await this.getServerContextWindow(model, controller.signal);
+          contextWindow = Math.min(serverWindow ?? MAX_CALL_CONTEXT_TOKENS, MAX_CALL_CONTEXT_TOKENS);
+        }
+        const budget = contextWindow ?? MAX_CALL_CONTEXT_TOKENS;
+        // Hard ceiling: never exceed 98% of the context window to avoid
+        // silent truncation by the model.
+        const contextCeiling = Math.floor(budget * 0.98);
+        const compactionThreshold = Math.floor(budget * 0.80);
         if (turn > 0 && estimatedTokens >= compactionThreshold) {
           const compacted = compactToolHistory(apiMessages, contextCeiling);
           if (compacted) {

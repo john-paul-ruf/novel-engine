@@ -275,17 +275,22 @@ async function fetchOllamaModels(ollamaBaseUrl: string, runner: OllamaCliRunner)
 /**
  * Fetch models from a llama-server instance via `/v1/models`.
  * llama-server typically serves a single model, but the endpoint
- * returns it in OpenAI format.
+ * returns it in OpenAI format. In router mode it lists several models,
+ * each with a load status.
  */
-async function fetchLlamaServerModels(baseUrl: string): Promise<ModelInfo[]> {
+async function fetchLlamaServerModels(client: LlamaServerClient): Promise<ModelInfo[]> {
+  const baseUrl = client.getBaseUrl();
   try {
     const resp = await fetch(`${baseUrl}/v1/models`, {
       method: 'GET',
       signal: AbortSignal.timeout(5_000),
     });
     if (!resp.ok) return [];
-    const data = await resp.json() as { data?: Array<{ id: string; owned_by?: string }> };
-    const models: ModelInfo[] = (data.data ?? []).map((m) => ({
+    const data = await resp.json() as {
+      data?: Array<{ id: string; owned_by?: string; status?: { value?: string } }>;
+    };
+    const entries = data.data ?? [];
+    const models: ModelInfo[] = entries.map((m) => ({
       id: m.id,
       label: m.id.split('/').pop() ?? m.id,
       description: `llama-server model — ${m.id}`,
@@ -293,6 +298,16 @@ async function fetchLlamaServerModels(baseUrl: string): Promise<ModelInfo[]> {
       supportsThinking: true,  // assume reasoning model per user
       supportsToolUse: true,
     }));
+
+    // Report the server's real per-slot context window so context building
+    // (ChatService, MultiCallOrchestrator) budgets against it instead of the
+    // 250K global ceiling. Models the server doesn't report keep
+    // contextWindow undefined (callers fall back to MAX_CALL_CONTEXT_TOKENS).
+    const windows = await client.getDiscoveryContextWindows(
+      entries.map((m) => ({ id: m.id, status: m.status?.value })),
+    );
+    for (const model of models) model.contextWindow = windows.get(model.id);
+
     return models;
   } catch {
     console.warn('[startup] Failed to fetch llama-server models');
@@ -582,7 +597,7 @@ async function initializeApp(): Promise<void> {
   const llamaAvailable = await llamaClient.isAvailable();
   let llamaModels: ModelInfo[] = [];
   if (llamaAvailable) {
-    llamaModels = await fetchLlamaServerModels(llamaClient.getBaseUrl());
+    llamaModels = await fetchLlamaServerModels(llamaClient);
     console.log(`[startup] llama-server detected at ${llamaClient.getBaseUrl()} — ${llamaModels.length} model(s) available`);
   } else {
     console.log(`[startup] llama-server not reachable at ${llamaClient.getBaseUrl()} — provider registered for configuration`);
