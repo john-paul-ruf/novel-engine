@@ -156,6 +156,47 @@ describe('chatStore', () => {
       expect(state.messages.at(-1)).toMatchObject({ role: 'user', content: 'write chapter one' });
     });
 
+    it('titles an untitled conversation from the first message without waiting for a reload', async () => {
+      useBookStore.setState({ activeSlug: 'book-a' });
+      const untitled = makeConversation({ id: 'conv-new', bookSlug: 'book-a', title: '' });
+      const other = makeConversation({ id: 'conv-other', bookSlug: 'book-a', title: 'Existing' });
+      useChatStore.setState({ activeConversation: untitled, conversations: [untitled, other], messages: [] });
+
+      const long = 'x'.repeat(120);
+      await useChatStore.getState().sendMessage(long);
+
+      const state = useChatStore.getState();
+      expect(state.activeConversation?.title).toBe('x'.repeat(80));
+      expect(state.conversations.find((c) => c.id === 'conv-new')?.title).toBe('x'.repeat(80));
+      expect(state.conversations.find((c) => c.id === 'conv-other')?.title).toBe('Existing');
+    });
+
+    it('leaves an existing title alone on later messages', async () => {
+      useBookStore.setState({ activeSlug: 'book-a' });
+      const titled = makeConversation({ id: 'conv-t', bookSlug: 'book-a', title: 'Chapter one plan' });
+      useChatStore.setState({ activeConversation: titled, conversations: [titled] });
+
+      await useChatStore.getState().sendMessage('a follow-up');
+
+      expect(useChatStore.getState().activeConversation?.title).toBe('Chapter one plan');
+      expect(useChatStore.getState().conversations[0].title).toBe('Chapter one plan');
+    });
+
+    it('does not title an untitled conversation that already has messages (the DB will not either)', async () => {
+      useBookStore.setState({ activeSlug: 'book-a' });
+      const seeded = makeConversation({ id: 'conv-s', bookSlug: 'book-a', title: '' });
+      useChatStore.setState({
+        activeConversation: seeded,
+        conversations: [seeded],
+        messages: [makeMessage({ id: 'm-0', role: 'assistant', conversationId: 'conv-s' })],
+      });
+
+      await useChatStore.getState().sendMessage('not the first message');
+
+      expect(useChatStore.getState().activeConversation?.title).toBe('');
+      expect(useChatStore.getState().conversations[0].title).toBe('');
+    });
+
     it('replaces the optimistic message with an error message when the bridge rejects', async () => {
       useBookStore.setState({ activeSlug: 'book-a' });
       useChatStore.setState({ activeConversation: convA });
